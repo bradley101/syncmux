@@ -1,1 +1,4 @@
 watchdog>=3.0.0
+
+# Development dependencies
+# pytest  # Uncomment for local testing
