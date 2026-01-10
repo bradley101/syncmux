@@ -8,7 +8,7 @@ import time
 import argparse
 from pathlib import Path
 
-from .daemon import SyncHandler, setup_ssh_control, cleanup_ssh_control
+from .daemon import SyncHandler, setup_ssh_control, cleanup_ssh_control, initial_clean_sync
 from .version import __version__
 
 try:
@@ -50,6 +50,10 @@ def main():
     parser.add_argument('--reconnect-delay', type=int, default=5,
                        help='Seconds between reconnection attempts (default: 5)')
     
+    # Initial sync option
+    parser.add_argument('--initial-sync', action='store_true',
+                       help='Perform initial clean sync before watching (mirrors source to dest, deletes extra files on dest)')
+    
     args = parser.parse_args()
     
     local_dir = Path(args.local_dir).resolve()
@@ -78,6 +82,21 @@ def main():
     }
     
     handler = SyncHandler(local_dir, args.remote_host, args.remote_dir, control_path, config)
+    
+    # Perform initial clean sync if requested (using handler's cached excludes)
+    if args.initial_sync:
+        print("\n" + "="*60)
+        print("Initial Clean Sync Mode")
+        print("="*60)
+        success = initial_clean_sync(local_dir, args.remote_host, args.remote_dir, control_path, handler.get_rsync_excludes())
+        if not success:
+            print("\n✗ Initial sync failed. Exiting.")
+            cleanup_ssh_control(control_path, args.remote_host)
+            sys.exit(1)
+        print("\n" + "="*60)
+        print("Starting file watcher...")
+        print("="*60)
+    
     observer = Observer()
     observer.schedule(handler, str(local_dir), recursive=True)
     

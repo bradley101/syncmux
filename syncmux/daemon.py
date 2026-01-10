@@ -9,6 +9,7 @@ import time
 import subprocess
 import hashlib
 from pathlib import Path
+from datetime import datetime
 
 try:
     from watchdog.events import FileSystemEventHandler
@@ -38,6 +39,106 @@ class SyncHandler(FileSystemEventHandler):
         self.repo_root = self.find_git_root()
         self.connection_failed = False
         self.last_connection_check = 0
+        
+        # Local sync log file
+        self.local_log_file = self.local_dir / '.syncmux-log'
+        
+        # Cache rsync excludes (read .gitignore once)
+        self._rsync_excludes = self._build_rsync_excludes()
+    
+    def _build_rsync_excludes(self):
+        """Build rsync exclude arguments from .gitignore plus default excludes (called once)"""
+        excludes = []
+        
+        # Always exclude these directories
+        always_exclude = ['.git', '.cache', '.syncmux-log']
+        for pattern in always_exclude:
+            excludes.extend(['--exclude', pattern])
+        
+        # Read .gitignore if it exists
+        gitignore_path = self.repo_root / '.gitignore'
+        if gitignore_path.exists():
+            try:
+                with open(gitignore_path, 'r') as f:
+                    for line in f:
+                        line = line.strip()
+                        # Skip empty lines and comments
+                        if line and not line.startswith('#'):
+                            # Handle negation patterns (rsync doesn't support ! the same way)
+                            if line.startswith('!'):
+                                continue
+                            excludes.extend(['--exclude', line])
+            except Exception as e:
+                print(f"⚠️  Could not read .gitignore: {e}")
+        
+        return excludes
+    
+    def get_timestamp(self):
+        """Get current timestamp in readable format"""
+        return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    
+    def get_file_diff(self, filepath):
+        """Get git diff for a file if in a git repo"""
+        try:
+            result = subprocess.run(
+                ['git', 'diff', 'HEAD', '--', str(filepath)],
+                cwd=str(self.repo_root),
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip()
+            else:
+                # Check if it's a new file (untracked)
+                status_result = subprocess.run(
+                    ['git', 'status', '--porcelain', str(filepath)],
+                    cwd=str(self.repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=5
+                )
+                if status_result.stdout.startswith('??'):
+                    return '[New untracked file]'
+                elif status_result.stdout.startswith('A'):
+                    return '[Newly added file]'
+                return '[No changes detected or binary file]'
+        except Exception as e:
+            return f'[Could not get diff: {e}]'
+    
+    def log_sync_local(self, filepath, is_batch=False, batch_files=None):
+        """Log sync operation to local log file with diff"""
+        timestamp = self.get_timestamp()
+        
+        try:
+            with open(self.local_log_file, 'a') as f:
+                f.write("=" * 60 + "\n")
+                f.write(f"Timestamp: {timestamp}\n")
+                
+                if is_batch and batch_files:
+                    f.write(f"Batch sync: {len(batch_files)} files\n")
+                    f.write(f"Remote: {self.remote_host}:{self.remote_dir}\n")
+                    f.write("-" * 40 + "\n")
+                    for fp in batch_files:
+                        rel_path = fp.relative_to(self.local_dir)
+                        f.write(f"\nFile: {rel_path}\n")
+                        diff = self.get_file_diff(fp)
+                        f.write(f"Diff:\n{diff}\n")
+                else:
+                    rel_path = filepath.relative_to(self.local_dir)
+                    f.write(f"Synced: {rel_path}\n")
+                    f.write(f"Remote: {self.remote_host}:{self.remote_dir}/{rel_path}\n")
+                    f.write("-" * 40 + "\n")
+                    diff = self.get_file_diff(filepath)
+                    f.write(f"Diff:\n{diff}\n")
+                
+                f.write("\n")
+        except Exception as e:
+            print(f"⚠️  Could not write to local log: {e}")
+    
+    def get_rsync_excludes(self):
+        """Return cached rsync exclude arguments"""
+        return self._rsync_excludes
     
     def find_git_root(self):
         """Find the git repository root"""
@@ -146,14 +247,22 @@ class SyncHandler(FileSystemEventHandler):
                 'rsync', '-az',
                 '--files-from', files_list,
                 '-e', f'ssh -o ControlPath={self.ssh_control}',
+            ]
+            # Add excludes from .gitignore + defaults
+            cmd.extend(self.get_rsync_excludes())
+            cmd.extend([
                 str(self.local_dir) + '/',
                 f"{self.remote_host}:{self.remote_dir}/"
-            ]
+            ])
             
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             
             if result.returncode == 0:
-                print(f"✓ Batch synced {len(filepaths)} files")
+                timestamp = self.get_timestamp()
+                print(f"[{timestamp}] ✓ Batch synced {len(filepaths)} files")
+                
+                # Log to local file
+                self.log_sync_local(None, is_batch=True, batch_files=filepaths)
                 
                 file_list = ', '.join([str(fp.relative_to(self.local_dir)) for fp in filepaths[:5]])
                 if len(filepaths) > 5:
@@ -205,14 +314,22 @@ class SyncHandler(FileSystemEventHandler):
             cmd = [
                 'rsync', '-az',
                 '-e', f'ssh -o ControlPath={self.ssh_control}',
+            ]
+            # Add excludes from .gitignore + defaults
+            cmd.extend(self.get_rsync_excludes())
+            cmd.extend([
                 str(filepath),
                 remote_path
-            ]
+            ])
             
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
             
             if result.returncode == 0:
-                print(f"✓ Synced: {rel_path}")
+                timestamp = self.get_timestamp()
+                print(f"[{timestamp}] ✓ Synced: {rel_path}")
+                
+                # Log to local file
+                self.log_sync_local(filepath)
                 
                 log_script = f'''cd {self.remote_dir} && {{
                     echo "========================================" >> .sync-log
@@ -342,3 +459,63 @@ def cleanup_ssh_control(control_path, remote_host):
         remote_host
     ], capture_output=True)
     print("✓ Connection closed")
+
+
+def initial_clean_sync(local_dir, remote_host, remote_dir, control_path, rsync_excludes):
+    """
+    Perform initial clean sync from source to destination.
+    Creates an exact mirror copy, deleting any extra files on destination.
+    """
+    local_dir = Path(local_dir).resolve()
+    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    
+    print(f"\n[{timestamp}] 🔄 Starting initial clean sync...")
+    print(f"   Source: {local_dir}")
+    print(f"   Destination: {remote_host}:{remote_dir}")
+    print(f"\n⚠️  WARNING: This will DELETE any files on destination that don't exist in source!")
+    
+    # Build rsync command with --delete for exact mirroring
+    cmd = [
+        'rsync', '-avz', '--delete', '--progress',
+        '-e', f'ssh -o ControlPath={control_path}',
+    ]
+    cmd.extend(rsync_excludes)
+    cmd.extend([
+        str(local_dir) + '/',
+        f"{remote_host}:{remote_dir}/"
+    ])
+    
+    try:
+        print(f"\n{'='*60}")
+        result = subprocess.run(cmd, text=True, timeout=300)
+        print(f"{'='*60}\n")
+        
+        if result.returncode == 0:
+            timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            print(f"[{timestamp}] ✓ Initial clean sync completed successfully!")
+            
+            # Log to local file
+            log_file = local_dir / '.syncmux-log'
+            try:
+                with open(log_file, 'a') as f:
+                    f.write("=" * 60 + "\n")
+                    f.write(f"Timestamp: {timestamp}\n")
+                    f.write(f"INITIAL CLEAN SYNC\n")
+                    f.write(f"Source: {local_dir}\n")
+                    f.write(f"Destination: {remote_host}:{remote_dir}\n")
+                    f.write(f"Status: SUCCESS\n")
+                    f.write("\n")
+            except Exception as e:
+                print(f"⚠️  Could not write to local log: {e}")
+            
+            return True
+        else:
+            print(f"✗ Initial sync failed with return code: {result.returncode}")
+            return False
+            
+    except subprocess.TimeoutExpired:
+        print(f"✗ Initial sync timed out after 5 minutes")
+        return False
+    except Exception as e:
+        print(f"✗ Initial sync error: {e}")
+        return False
