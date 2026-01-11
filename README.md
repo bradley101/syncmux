@@ -94,8 +94,13 @@ index ...
 Records incoming syncs. If the remote directory is a git repo, it also attempts to capture the diff of the applied changes relative to the remote `HEAD`.
 
 ## Contributing
-
+ 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for details on how to contribute to syncmux.
+
+## Testing
+
+For details on running the containerized test suite (simulating local and remote environments), see [tests/README.md](tests/README.md).
+
 
 ## License
 

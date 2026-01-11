@@ -1,0 +1,34 @@
+version: '3.8'
+
+services:
+  remote:
+    build:
+      context: ../../
+      dockerfile: tests/docker/Dockerfile.remote
+    image: syncmux-remote
+    container_name: syncmux-remote
+    networks:
+      - syncmux-net
+    volumes:
+      - sync_target:/home/testuser/sync_target
+
+  local:
+    build:
+      context: ../../
+      dockerfile: tests/docker/Dockerfile.local
+    image: syncmux-local
+    container_name: syncmux-local
+    networks:
+      - syncmux-net
+    volumes:
+      - ./data:/data
+    environment:
+      - SSH_AUTH_SOCK=/ssh-agent
+    depends_on:
+      - remote
+
+networks:
+  syncmux-net:
+
+volumes:
+  sync_target:

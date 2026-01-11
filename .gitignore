@@ -12,3 +12,6 @@ venv/
 .DS_Store
 .sync-pause
 .sync-log
+
+# Test artifacts
+tests/docker/data/
