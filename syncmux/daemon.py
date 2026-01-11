@@ -370,7 +370,11 @@ class SyncHandler(FileSystemEventHandler):
         
         parts = filepath.parts
         skip_dirs = {'.git', '__pycache__', 'node_modules', '.venv', 'venv', '.DS_Store'}
+        skip_files = {'.syncmux-log', '.sync-pause'}
         skip_exts = {'.pyc', '.swp', '.swo', '.swn', '.tmp'}
+        
+        if filepath.name in skip_files:
+            return False
         
         if any(d in parts for d in skip_dirs):
             return False
@@ -401,26 +405,92 @@ class SyncHandler(FileSystemEventHandler):
         
     def on_created(self, event):
         self.on_modified(event)
-    
+
+    def on_deleted(self, event):
+        self.on_modified(event)
+
     def process_pending(self):
         """Process pending syncs after debounce period"""
         now = time.time()
-        to_sync = []
+        to_process = []
         
         for filepath, timestamp in list(self.pending_syncs.items()):
             if now - timestamp >= self.debounce_time:
-                to_sync.append(filepath)
+                to_process.append(filepath)
                 del self.pending_syncs[filepath]
         
-        if not to_sync:
+        if not to_process:
             return
+            
+        to_sync = []
+        to_delete = []
         
-        if len(to_sync) >= self.batch_threshold:
-            print(f"📦 Detected bulk operation ({len(to_sync)} files), using batch sync...")
-            self.sync_batch(to_sync)
-        else:
-            for filepath in to_sync:
-                self.sync_file(filepath)
+        for filepath in to_process:
+            if filepath.exists():
+                to_sync.append(filepath)
+            else:
+                to_delete.append(filepath)
+        
+        # Handle Syncs
+        if to_sync:
+            if len(to_sync) >= self.batch_threshold:
+                print(f"📦 Detected bulk sync ({len(to_sync)} files), using batch sync...")
+                self.sync_batch(to_sync)
+            else:
+                for filepath in to_sync:
+                    self.sync_file(filepath)
+
+        # Handle Deletions
+        if to_delete:
+            print(f"🗑️  Detected {len(to_delete)} deletions...")
+            self.delete_batch(to_delete)
+
+    def delete_batch(self, filepaths):
+        """Delete multiple files on remote"""
+        if not filepaths:
+            return
+
+        if not self.ensure_connection():
+            print(f"✗ Cannot delete {len(filepaths)} files - no connection")
+            for fp in filepaths:
+                self.pending_syncs[fp] = time.time()
+            return
+            
+        try:
+            # Prepare remote paths
+            remote_paths = []
+            for fp in filepaths:
+                rel_path = fp.relative_to(self.local_dir)
+                # Escape spaces/quotes if needed? simplistic approach for now
+                r_path = f"{self.remote_dir}/{rel_path}"
+                remote_paths.append(f'"{r_path}"')
+            
+            paths_str = " ".join(remote_paths)
+            
+            # Use rm -f to avoid errors if already gone
+            cmd = [
+                'ssh', '-o', f'ControlPath={self.ssh_control}',
+                self.remote_host,
+                f'rm -f {paths_str}'
+            ]
+            
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            
+            if result.returncode == 0:
+                timestamp = self.get_timestamp()
+                print(f"[{timestamp}] 🗑️  Deleted {len(filepaths)} files on remote")
+                
+                # Log to local
+                self.log_sync_local(None, is_batch=True, batch_files=filepaths) # Reusing log structure to just list them
+                
+                return True
+            else:
+                print(f"✗ Failed to delete: {result.stderr}")
+                return False
+                
+        except Exception as e:
+            print(f"✗ Error deleting files: {e}")
+            return False
 
 
 def setup_ssh_control(remote_host, keepalive_interval=15, keepalive_count_max=3):
